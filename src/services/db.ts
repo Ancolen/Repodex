@@ -969,22 +969,85 @@ export interface CompactResult {
     bytesRemoved: number;
     oldVersionsRemoved: number;
   };
+  /**
+   * Native indexes dropped before `optimize()` and rebuilt fresh afterwards.
+   * Optional on the wire so older fixtures/payloads without it stay valid;
+   * `compactTable` always fills it in (empty array when the table had none).
+   */
+  indexes?: {
+    rebuilt: string[];
+  };
+}
+
+/** Single-column native index spec captured before an `optimize()` rebuild. */
+interface RebuildableIndexSpec {
+  column: string;
+  indexType: string;
+}
+
+/** Native index types `compactTable` knows how to recreate. */
+function isRebuildableIndexType(indexType: string): boolean {
+  return /fts|inverted|ivf|hnsw|flat|vector/i.test(indexType);
+}
+
+/**
+ * Recreates one native index with the same config the project's own builders
+ * use (`rebuildIndexConfig` — FTS/BM25 legs, including the `symbolName`
+ * n-gram tokenizer; vector columns use LanceDB's default ANN config).
+ */
+async function recreateNativeIndex(t: Table, spec: RebuildableIndexSpec): Promise<void> {
+  const config = rebuildIndexConfig(spec.column, spec.indexType);
+  await t.createIndex(
+    spec.column,
+    config ? { config, waitTimeoutSeconds: 300 } : { waitTimeoutSeconds: 300 },
+  );
+}
+
+/** Best-effort rebuild of the given specs; returns one error string per failure. */
+async function recreateNativeIndexes(
+  t: Table,
+  specs: RebuildableIndexSpec[],
+): Promise<string[]> {
+  const errors: string[] = [];
+  for (const spec of specs) {
+    try {
+      await recreateNativeIndex(t, spec);
+    } catch (err) {
+      errors.push(`'${spec.column}': ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  return errors;
 }
 
 /**
  * Compacts a table with LanceDB's NATIVE `optimize` (proposal O3): merges
- * small fragments, prunes old dataset versions and adds new data to existing
- * indices — `VACUUM` semantics, never a hand-rolled rewriter. Runs inside the
- * per-table write lock, exactly like every other table write, so a compaction
- * cannot interleave with an index job's writes.
+ * small fragments, prunes old dataset versions and rebuilds the native
+ * indexes fresh — `VACUUM` semantics, never a hand-rolled rewriter. Runs inside
+ * the per-table write lock, exactly like every other table write, so a
+ * compaction cannot interleave with an index job's writes.
+ *
+ * Native indexes are DROPPED before `optimize()` and recreated afterwards.
+ * LanceDB 0.30.0's incremental index maintenance inside `optimize()` is broken
+ * in two ways this sidesteps deterministically:
+ *   - FTS: `lance-index 7.0.0`'s `TokenSet::remap` shifts token ids when a
+ *     deletion empties posting lists but leaves `next_id` stale; the next merge
+ *     of index partitions (`merge_from`) indexes past `posting_lists` and the
+ *     native worker panics — "Panic in async function" after a delete+append
+ *     sync (hit on a 65k-chunk table, 2026-12-16).
+ *   - ANN: `optimize()` over an appended vector index leaves duplicate manifest
+ *     entries for the same native index (`vector_idx` listed twice).
+ * Rebuilding from the rows after compaction is bounded (seconds on large tables)
+ * and leaves exactly one fully-covered index per column. If `optimize()` throws
+ * after the drop, the dropped indexes are restored before the error propagates.
  *
  * `cleanupOlderThan` overrides LanceDB's default 7-day version-retention
  * window; pass `new Date()` to keep only the current version (the explicit
  * space-reclaim lever for tables whose per-file commits accumulated hundreds
  * of thousands of manifests). Omitted = native default (7 days).
  *
- * On an already-compact table it is a native no-op (zero stats), which the
- * callers report as "nothing to do" rather than an error.
+ * On an already-compact table the optimize stats are zero, which the callers
+ * report as "nothing to do" rather than an error (indexes are still rebuilt
+ * only when they existed before).
  */
 export async function compactTable(
   table: string,
@@ -997,9 +1060,56 @@ export async function compactTable(
       throw new Error(`Table '${table}' does not exist on disk — index the project first.`);
     }
     const t = await conn.openTable(table);
-    const s = opts.cleanupOlderThan
-      ? await t.optimize({ cleanupOlderThan: opts.cleanupOlderThan })
-      : await t.optimize();
+
+    // Snapshot the rebuildable single-column native indexes. Duplicate manifest
+    // entries (same name) collapse to one spec; names are a Set so a shared
+    // native name is dropped once. Composite/unknown index types are left for
+    // optimize() itself (Repodex never creates them).
+    const before = await t.listIndices();
+    const specs: RebuildableIndexSpec[] = [];
+    const specByName = new Map<string, RebuildableIndexSpec>();
+    const seenSpecKeys = new Set<string>();
+    for (const ix of before) {
+      if (ix.columns.length !== 1 || !isRebuildableIndexType(ix.indexType)) continue;
+      const column = ix.columns[0];
+      if (column === undefined) continue;
+      const spec: RebuildableIndexSpec = { column, indexType: ix.indexType };
+      const key = `${column}\u0000${ix.indexType}`;
+      if (!seenSpecKeys.has(key)) {
+        seenSpecKeys.add(key);
+        specs.push(spec);
+      }
+      if (!specByName.has(ix.name)) specByName.set(ix.name, spec);
+    }
+
+    const dropped: RebuildableIndexSpec[] = [];
+    let s;
+    try {
+      for (const name of specByName.keys()) {
+        await t.dropIndex(name);
+        const spec = specByName.get(name);
+        if (spec) dropped.push(spec);
+      }
+      s = opts.cleanupOlderThan
+        ? await t.optimize({ cleanupOlderThan: opts.cleanupOlderThan })
+        : await t.optimize();
+    } catch (err) {
+      const restoreErrors = await recreateNativeIndexes(t, dropped);
+      const message = err instanceof Error ? err.message : String(err);
+      throw new Error(
+        restoreErrors.length > 0
+          ? `${message}; restoring dropped native index(es) also failed: ${restoreErrors.join("; ")}`
+          : message,
+      );
+    }
+
+    const rebuildErrors = await recreateNativeIndexes(t, specs);
+    if (rebuildErrors.length > 0) {
+      throw new Error(
+        `table '${table}' was optimized, but rebuilding native index(es) failed: ${rebuildErrors.join("; ")}`,
+      );
+    }
+
     return {
       table,
       compaction: {
@@ -1011,6 +1121,9 @@ export async function compactTable(
       prune: {
         bytesRemoved: s.prune.bytesRemoved,
         oldVersionsRemoved: s.prune.oldVersionsRemoved,
+      },
+      indexes: {
+        rebuilt: specs.map((spec) => spec.column),
       },
     };
   });

@@ -152,4 +152,70 @@ describe("dropRedundantIndexes (real temp LanceDB)", () => {
   test("a missing table is an honest error, not a silent success", async () => {
     await expect(db.dropRedundantIndexes("cov_does_not_exist")).rejects.toThrow(/does not exist/);
   });
+
+  test("compactTable rebuilds native indexes fresh after a delete+append sync", async () => {
+    // Regression for LanceDB 0.30.0's native index maintenance inside
+    // optimize(): the FTS merge can panic on a multi-partition index after
+    // deleted rows remap token ids, and an appended vector index is left with
+    // duplicate manifest entries. compactTable drops and recreates every
+    // native index from the compacted rows instead.
+    const table = "cov_rebuild";
+    const dim = 8;
+    const vec = (base: number) => Array.from({ length: dim }, (_, i) => base + 0.001 * i);
+    const rec = (file: string, chunk: number): CodeRecord => {
+      const n = `${file.replace(/[^a-z0-9]/gi, "_")}_${chunk}`;
+      return {
+        id: `${file}#${chunk}`,
+        filePath: file,
+        content: `export function fn_${n}() { return ${chunk}; }`,
+        vector: vec(0.1),
+        language: "typescript",
+        symbolName: `fn_${n}`,
+        symbolType: "function",
+        startLine: 1,
+        endLine: 2,
+        doc: `docs for fn_${n}`,
+        doc_vector: vec(0.2),
+        id_terms: `fn ${n}`,
+      };
+    };
+    const fileRecords = (prefix: string, start: number, count: number): CodeRecord[] => {
+      const out: CodeRecord[] = [];
+      for (let f = start; f < start + count; f++) {
+        for (let c = 0; c < 5; c++) out.push(rec(`/proj/${prefix}_${f}.ts`, c));
+      }
+      return out;
+    };
+
+    await db.replaceFileRecords(table, fileRecords("a", 0, 60), []);
+    await db.ensureFtsIndex(table);
+    expect(await db.ensureVectorIndex(table, 50, "vector", 300)).toBe(true);
+    expect(await db.ensureVectorIndex(table, 50, "doc_vector", 300)).toBe(true);
+    expect((await db.indexCoverage(table))!.gapRatio).toBe(0);
+
+    // Simulate a sync: replace 10 files, delete 5, add 10 new → new fragments
+    // behind the indexes and deleted rows in the old fragments.
+    const replaced = fileRecords("a", 0, 10);
+    const added = fileRecords("b", 0, 10);
+    const deletePaths = [
+      ...Array.from({ length: 10 }, (_, i) => `/proj/a_${i}.ts`),
+      ...Array.from({ length: 5 }, (_, i) => `/proj/a_${50 + i}.ts`),
+    ];
+    await db.replaceFileRecords(table, [...replaced, ...added], deletePaths);
+    expect((await db.indexCoverage(table))!.gapRatio).toBeGreaterThan(0);
+
+    const r = await db.compactTable(table);
+    expect(r.indexes?.rebuilt).toContain("content");
+    expect(r.indexes?.rebuilt).toContain("symbolName");
+    expect(r.indexes?.rebuilt).toContain("vector");
+    expect(r.indexes?.rebuilt).toContain("doc_vector");
+
+    // Fully covered again, and exactly one native index per column (no
+    // duplicate manifest entries from optimize's incremental ANN path).
+    const cov = await db.indexCoverage(table);
+    expect(cov!.gapRatio).toBe(0);
+    expect(cov!.duplicates).toEqual([]);
+    for (const col of cov!.columns) expect(col.indexCount).toBe(1);
+    expect(await db.countTableRows(table)).toBe(60 * 5 - 5 * 5 + 10 * 5);
+  }, 60_000);
 });

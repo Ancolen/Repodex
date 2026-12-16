@@ -892,8 +892,10 @@ export function formatCompactResult(r: CompactResult): string {
   const c = r.compaction;
   const compacted = c.fragmentsRemoved > 0;
   const head = `Compacted '${r.table}':`;
+  const rebuilt = r.indexes?.rebuilt.length ?? 0;
   if (!compacted && r.prune.oldVersionsRemoved === 0) {
-    return `${head} nothing to do (already compact — no fragmented files, no old versions).`;
+    const tail = rebuilt > 0 ? `; ${rebuilt} native index(es) rebuilt fresh` : "";
+    return `${head} nothing to do (already compact — no fragmented files, no old versions${tail}).`;
   }
   const bits: string[] = [];
   if (compacted) {
@@ -904,6 +906,9 @@ export function formatCompactResult(r: CompactResult): string {
   }
   if (r.prune.oldVersionsRemoved > 0) {
     bits.push(`${r.prune.oldVersionsRemoved} old version(s) pruned (${formatBytes(r.prune.bytesRemoved)} freed)`);
+  }
+  if (rebuilt > 0) {
+    bits.push(`${rebuilt} native index(es) rebuilt fresh`);
   }
   return `${head} ${bits.join("; ")}.`;
 }

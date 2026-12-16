@@ -6,6 +6,37 @@ Version-by-version implementation history, **newest first**. For the current don
 
 ---
 
+## Unreleased
+
+### Fixed — `compactTable` no longer trips LanceDB's broken incremental index maintenance
+
+- **Native indexes are dropped and rebuilt fresh around `optimize()`**
+  (`src/services/db.ts → compactTable`). LanceDB 0.30.0 (native
+  `lance-index 7.0.0`) has two bugs in `optimize()`'s incremental index update
+  path, both hit by an incremental sync that deletes/replaces rows and appends
+  new ones:
+  - **FTS panic** — `TokenSet::remap` shifts token ids when a deletion empties
+    posting lists but leaves `next_id` stale; when the next merge of index
+    partitions (`merge_from`) adds a new token, its id indexes past
+    `posting_lists` and the native worker panics (`inverted/builder.rs:856`,
+    `index out of bounds`) — surfaced as `Panic in async function`. Observed
+    live on a 65k-chunk table: auto-maintenance failed after every sync and
+    `cidx compact` failed the same way.
+  - **Duplicate ANN manifest entries** — optimizing an appended vector index
+    leaves the same native name listed twice (`vector_idx` ×2).
+  `compactTable` now snapshots the single-column native indexes (FTS incl. the
+  `symbolName` n-gram config, ANN columns), drops them, runs the native
+  `optimize()` (compaction + prune), then recreates each index from the
+  compacted rows — `ensureFtsIndex`/`ensureVectorIndex`-equivalent configs,
+  synchronous build. If `optimize()` throws, the dropped indexes are restored
+  before the error propagates; per-index rebuild failures are reported, never
+  hidden. `CompactResult` gains an optional `indexes.rebuilt` list and
+  `formatCompactResult` mentions the rebuild.
+- Tests: `tests/db-coverage.test.ts` — real temp-LanceDB table with FTS +
+  `vector` + `doc_vector` indexes, delete/replace/append sync, then
+  `compactTable`: full coverage, exactly one index per column (no duplicate
+  manifest entries), row count preserved.
+
 ## 2.10.1 (2026-11-22)
 
 ### Added — `cidx doctor --fix` repairs duplicate native indexes in place
